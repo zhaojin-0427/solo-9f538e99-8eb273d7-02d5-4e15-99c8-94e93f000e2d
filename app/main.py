@@ -8,9 +8,14 @@
 
 任何写入都先按"入账后的整串记录"完整重放复核：无解则返回 409 并指出
 最早对不上的那笔，本次修改不落库。
+
+并发追加同一本台账时，由 app.locking 的 per-session 锁把"重读笔序 →
+整串复核 → 分配连续笔号 → 写入"串行化，按实际入账笔序复核；不同台账
+各用各的锁，互不阻塞。
 """
 from __future__ import annotations
 
+import sqlite3
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -21,9 +26,15 @@ from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import db, solver
+from .locking import write_locks
 from .schemas import RecordIn, RecordOut, SessionCreate, SessionState, SessionSummary
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+# 追加时若在锁外仍撞上 (session_id, seq) 唯一约束（典型：同库被进程外的
+# 写入者改动），按最新笔序整体重读重核的最大次数。单进程 Compose 部署下
+# 每本台账的写关键区已由 write_locks 串行化，正常一次即成功。
+_APPEND_SEQ_RETRIES = 3
 
 
 @asynccontextmanager
@@ -76,6 +87,10 @@ def _record_out(row: Any) -> RecordOut:
         delta_max=row["delta_max"],
         updated_at=row["updated_at"],
     )
+
+
+def _solver_record(row: Any) -> solver.Record:
+    return solver.Record(row["heading"], row["delta_min"], row["delta_max"])
 
 
 def _build_state(session_row: Any, record_rows: list[Any]) -> SessionState:
@@ -190,35 +205,71 @@ def get_session(session_id: int) -> SessionState:
 def append_record(session_id: int, payload: RecordIn) -> SessionState:
     """逐次登记一笔：停下方位 + 本次转角估计范围。
 
-    先把新读数接到整串末尾完整复核；若无解，返回 409 和最早对不上的笔号，
-    且本笔不写入。
+    并发追加同一本台账时，所有请求在该台账的专用锁内排队，**按实际入账的
+    笔序**处理：每次都重新读取已落库的笔串、把新读数接到末尾构造"入账后的
+    整串"完整复核，笔号取 ``现有笔数 + 1``（连续）。复核无解返回 409 和
+    最早对不上的笔号及该笔之前的候选角，本笔不写入、先入账的记录全部保留。
+
+    不同台账使用不同的锁，一本台账复核期间不阻塞其他台账追加。
     """
     session_row = _get_session_or_404(session_id)
-    existing = db.list_records(session_id)
-    next_seq = len(existing) + 1
 
-    candidate_rows = [
-        solver.Record(r["heading"], r["delta_min"], r["delta_max"]) for r in existing
-    ] + [solver.Record(payload.heading, payload.delta_min, payload.delta_max)]
-    ev = solver.evaluate(
-        session_row["lower_limit"],
-        session_row["upper_limit"],
-        session_row["handover_heading"],
-        candidate_rows,
-    )
-    if ev.first_conflict_seq is not None:
-        failing = RecordOut(
-            seq=ev.first_conflict_seq,
-            heading=payload.heading,
-            delta_min=payload.delta_min,
-            delta_max=payload.delta_max,
-        )
-        raise _conflict(ev, ev.first_conflict_seq, failing)
+    with write_locks.serialize(session_id):
+        # 锁内重读：并发的另一笔可能已经按顺序入账，不能用锁外读到的旧笔数。
+        for attempt in range(_APPEND_SEQ_RETRIES):
+            existing = db.list_records(session_id)
+            next_seq = len(existing) + 1
 
-    db.insert_record(
-        session_id, next_seq, payload.heading, payload.delta_min, payload.delta_max
+            candidate_records = [_solver_record(r) for r in existing] + [
+                solver.Record(payload.heading, payload.delta_min, payload.delta_max)
+            ]
+            ev = solver.evaluate(
+                session_row["lower_limit"],
+                session_row["upper_limit"],
+                session_row["handover_heading"],
+                candidate_records,
+            )
+            if ev.first_conflict_seq is not None:
+                failing_seq = ev.first_conflict_seq
+                failing = RecordOut(
+                    seq=failing_seq,
+                    heading=payload.heading,
+                    delta_min=payload.delta_min,
+                    delta_max=payload.delta_max,
+                )
+                raise _conflict(ev, failing_seq, failing)
+
+            try:
+                db.insert_record(
+                    session_id,
+                    next_seq,
+                    payload.heading,
+                    payload.delta_min,
+                    payload.delta_max,
+                )
+            except sqlite3.IntegrityError:
+                # 兜底：笔号唯一约束被同库的进程外写入者撞掉。本次基于旧笔序
+                # 的结论作废，回到循环开头按最新实际笔序重读、重核、重分笔号。
+                if attempt == _APPEND_SEQ_RETRIES - 1:
+                    raise HTTPException(
+                        status_code=503,
+                        detail={
+                            "error": "append_serialization_conflict",
+                            "message": (
+                                "台账正被其他写入者并发修改，追加未能在重试后完成；"
+                                "本次读数未入账，请稍后重试。"
+                            ),
+                        },
+                    )
+                continue
+
+            return _build_state(session_row, db.list_records(session_id))
+
+    # 理论上循环内必有 return 或 raise。
+    raise HTTPException(
+        status_code=500,
+        detail={"error": "append_failed", "message": "追加流程异常结束，请重试。"},
     )
-    return _build_state(session_row, db.list_records(session_id))
 
 
 @app.put(
@@ -233,43 +284,45 @@ def correct_record(session_id: int, seq: int, payload: RecordIn) -> SessionState
     返回 409 并指出最早对不上的那笔，原记录保持不变。
     """
     session_row = _get_session_or_404(session_id)
-    target = db.get_record(session_id, seq)
-    if target is None:
-        raise HTTPException(status_code=404, detail=f"第 {seq} 笔记录不存在")
 
-    rows = db.list_records(session_id)
-    candidate_records: list[solver.Record] = []
-    for r in rows:
-        if r["seq"] == seq:
-            candidate_records.append(
-                solver.Record(payload.heading, payload.delta_min, payload.delta_max)
-            )
-        else:
-            candidate_records.append(
-                solver.Record(r["heading"], r["delta_min"], r["delta_max"])
-            )
+    # 与追加共用同一台账锁：更正的"读整串-复核-原地更新"不能与并发追加交错，
+    # 保证落库的整串一定是按最新实际笔序复核通过的串。
+    with write_locks.serialize(session_id):
+        target = db.get_record(session_id, seq)
+        if target is None:
+            raise HTTPException(status_code=404, detail=f"第 {seq} 笔记录不存在")
 
-    ev = solver.evaluate(
-        session_row["lower_limit"],
-        session_row["upper_limit"],
-        session_row["handover_heading"],
-        candidate_records,
-    )
-    if ev.first_conflict_seq is not None:
-        failing_seq = ev.first_conflict_seq
-        if failing_seq == seq:
-            failing = RecordOut(
-                seq=seq,
-                heading=payload.heading,
-                delta_min=payload.delta_min,
-                delta_max=payload.delta_max,
-            )
-        else:
-            fr = rows[failing_seq - 1]
-            failing = _record_out(fr)
-        raise _conflict(ev, failing_seq, failing)
+        rows = db.list_records(session_id)
+        candidate_records: list[solver.Record] = []
+        for r in rows:
+            if r["seq"] == seq:
+                candidate_records.append(
+                    solver.Record(payload.heading, payload.delta_min, payload.delta_max)
+                )
+            else:
+                candidate_records.append(_solver_record(r))
 
-    db.update_record(
-        session_id, seq, payload.heading, payload.delta_min, payload.delta_max
-    )
-    return _build_state(session_row, db.list_records(session_id))
+        ev = solver.evaluate(
+            session_row["lower_limit"],
+            session_row["upper_limit"],
+            session_row["handover_heading"],
+            candidate_records,
+        )
+        if ev.first_conflict_seq is not None:
+            failing_seq = ev.first_conflict_seq
+            if failing_seq == seq:
+                failing = RecordOut(
+                    seq=seq,
+                    heading=payload.heading,
+                    delta_min=payload.delta_min,
+                    delta_max=payload.delta_max,
+                )
+            else:
+                fr = rows[failing_seq - 1]
+                failing = _record_out(fr)
+            raise _conflict(ev, failing_seq, failing)
+
+        db.update_record(
+            session_id, seq, payload.heading, payload.delta_min, payload.delta_max
+        )
+        return _build_state(session_row, db.list_records(session_id))
