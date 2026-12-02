@@ -1,0 +1,24 @@
+services:
+  pantilt-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: pantilt-handover-api:1.0.0
+    container_name: pantilt-handover-api
+    ports:
+      - "8000:8000"
+    environment:
+      # SQLite 数据库文件放在挂载卷里，容器重建后台账仍在
+      DATABASE_PATH: /data/pantilt.db
+    volumes:
+      - pantilt-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/docs', timeout=5)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+volumes:
+  pantilt-data:

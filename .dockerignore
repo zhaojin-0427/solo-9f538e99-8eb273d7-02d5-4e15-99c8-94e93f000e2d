@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+data/
+.git/
+.gitignore
+README.md
+tests/
